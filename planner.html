@@ -214,6 +214,15 @@ footer{border-top:1px solid var(--border);padding:38px 5%}.footer-inner{display:
 </div></footer>
 
 <script>
+/* ============ AI SETTINGS — EDIT THESE ============
+   OPTION 1 (easiest): leave AI_URL empty and paste your OpenRouter key below.
+   OPTION 2 (safer): put your Cloudflare Worker URL in AI_URL (the key then lives in the Worker). */
+const AI_URL = "";                              // e.g. "https://yatra-ai.yourname.workers.dev"
+const OPENROUTER_KEY = "PASTE_YOUR_KEY_HERE";   // only used when AI_URL is empty
+const MODEL = "particle-ai/particle-1:free";    // exact model ID from openrouter.ai/models
+const AI_TIMEOUT_MS = 60000;                    // after this, the local planner takes over
+/* ================================================= */
+
 const navbar=document.getElementById("navbar");
 const form=document.getElementById("plannerForm");
 const destination=document.getElementById("destination");
@@ -316,8 +325,7 @@ Nature:[["🌿","Nature experience","Explore a natural setting connected to the 
 Stories:[["📖","Place story","Learn the story behind a destination instead of only seeing it."],["🗺️","Hidden context","Discover the history and meaning behind a selected place."]],
 Crafts:[["🧵","Craft experience","Explore a locally rooted craft tradition."],["🎨","Maker story","Understand the people and process behind a craft."]],
 History:[["🏛️","Heritage experience","Explore an important historical layer of the destination."],["📜","History with context","Understand why the place matters."]],
-Adventure:[["🥾","Outdoor experience","Add a suitable outdoor activity."],["⛰️","Explore beyond","Go beyond the standard tourist route."]
-]
+Adventure:[["🥾","Outdoor experience","Add a suitable outdoor activity."],["⛰️","Explore beyond","Go beyond the standard tourist route."]]
 },
 fallback:["🧭","Discover the destination deeper","Yatra connects attractions with local experiences, food, people and stories."]
 };
@@ -348,9 +356,10 @@ document.getElementById("statusText").textContent=d&&interests.length?"Your pref
 }
 
 function safe(v){
-const div=document.createElement("div");div.textContent=v;return div.innerHTML;
+const div=document.createElement("div");div.textContent=v==null?"":v;return div.innerHTML;
 }
 
+/* ---------- Local (offline) planner: used as fallback ---------- */
 function createActivities(data,profile,day){
 const interests=data.interests.length?data.interests:["Culture","Food","Nature","Stories"];
 const primary=interests[(day-1)%interests.length];
@@ -373,38 +382,109 @@ if(interests.includes("Nature"))return "Landscape & exploration";
 return "Discover beyond the obvious";
 }
 
-function generateJourney(data){
+function buildLocalPlan(data){
 const profile=findProfile(data.destination);
 const days=Math.min(Math.max(Number(data.duration)||3,2),7);
+return Array.from({length:days},(_,i)=>({
+title:dayTitle(i+1,days,data),
+activities:createActivities(data,profile,i+1)
+}));
+}
+
+/* ---------- AI planner ---------- */
+function buildPrompt(data){
+const days=Math.min(Math.max(Number(data.duration)||3,1),7);
+return `You are Yatra, a travel planning agent focused on meaningful, local, culturally rich experiences (food, people, crafts, stories, heritage, nature), not generic tourist checklists.
+
+Create a ${days}-day itinerary for: ${data.destination}
+Travel style: ${data.style}
+Budget: ${data.budget}
+Interests: ${data.interests.join(", ")||"open to anything"}
+Traveller notes: ${data.notes||"none"}
+
+Rules:
+- Use only real places and real local traditions. If unsure about a specific place, stay general instead of inventing names.
+- Exactly ${days} days, 2 to 3 activities per day, in a sensible geographic and time order.
+- Respect the budget and the traveller notes.
+- Reply with ONLY raw JSON, no markdown, no code fences, in this shape:
+{"days":[{"title":"short day theme","activities":[{"icon":"one emoji","title":"short title","description":"one sentence, max 22 words"}]}]}`;
+}
+
+function parseAIJson(text){
+text=String(text||"").replace(/```json|```/g,"").trim();
+const s=text.indexOf("{"), e=text.lastIndexOf("}");
+if(s===-1||e===-1) throw new Error("No JSON in AI reply");
+return JSON.parse(text.slice(s,e+1));
+}
+
+async function fetchAIPlan(data){
+const controller=new AbortController();
+const timer=setTimeout(()=>controller.abort(),AI_TIMEOUT_MS);
+try{
+let json;
+if(AI_URL){
+// Option 2: Cloudflare Worker (the Worker builds the prompt and holds the key)
+const res=await fetch(AI_URL,{
+method:"POST",headers:{"Content-Type":"application/json"},
+body:JSON.stringify(data),signal:controller.signal
+});
+if(!res.ok) throw new Error("Worker error "+res.status);
+json=await res.json();
+}else{
+// Option 1: call OpenRouter directly from the browser
+if(!OPENROUTER_KEY||OPENROUTER_KEY==="PASTE_YOUR_KEY_HERE") throw new Error("No API key set");
+const res=await fetch("https://openrouter.ai/api/v1/chat/completions",{
+method:"POST",
+headers:{"Content-Type":"application/json","Authorization":"Bearer "+OPENROUTER_KEY},
+body:JSON.stringify({model:MODEL,messages:[{role:"user",content:buildPrompt(data)}],temperature:0.8}),
+signal:controller.signal
+});
+if(!res.ok) throw new Error("OpenRouter error "+res.status);
+const out=await res.json();
+json=parseAIJson(out?.choices?.[0]?.message?.content);
+}
+if(!Array.isArray(json.days)||!json.days.length) throw new Error("Bad AI response");
+return json.days.map(d=>({
+title:d.title||"Explore the destination",
+activities:(d.activities||[]).slice(0,3).map(a=>[a.icon||"📍",a.title||"Local experience",a.description||""])
+}));
+}finally{
+clearTimeout(timer);
+}
+}
+
+/* ---------- Render + save ---------- */
+function renderJourney(data,plan,source){
 const grid=document.getElementById("resultGrid");
 grid.innerHTML="";
 document.getElementById("resultTitle").textContent=`${data.destination}, your way.`;
 document.getElementById("resultDescription").textContent=
-`A ${data.style.toLowerCase()} ${days}-day journey built around ${data.interests.length?data.interests.join(", ").toLowerCase():"local experiences"} — not just a list of attractions.`;
+`A ${data.style.toLowerCase()} ${plan.length}-day journey built around ${data.interests.length?data.interests.join(", ").toLowerCase():"local experiences"}${source==="ai"?" — crafted by Yatra AI.":"."}`;
 
-for(let day=1;day<=days;day++){
+plan.forEach((d,i)=>{
 const card=document.createElement("article");card.className="result-day";
-const activities=createActivities(data,profile,day);
-card.innerHTML=`<div class="day-number">DAY ${day}</div>
-<h3>${safe(dayTitle(day,days,data))}</h3>
-${activities.map(a=>`<div class="activity"><div class="activity-icon">${a[0]}</div><div class="activity-info"><strong>${safe(a[1])}</strong><span>${safe(a[2])}</span></div></div>`).join("")}`;
+card.innerHTML=`<div class="day-number">DAY ${i+1}</div>
+<h3>${safe(d.title)}</h3>
+${d.activities.map(a=>`<div class="activity"><div class="activity-icon">${safe(a[0])}</div><div class="activity-info"><strong>${safe(a[1])}</strong><span>${safe(a[2])}</span></div></div>`).join("")}`;
 grid.appendChild(card);
-}
+});
 
-const journey={
-destination:data.destination,duration:days,style:data.style,budget:data.budget,
+const profile=findProfile(data.destination);
+try{
+localStorage.setItem("yatraJourney",JSON.stringify({
+destination:data.destination,duration:plan.length,style:data.style,budget:data.budget,
 interests:data.interests,notes:data.notes,startDate:data.startDate,
 destinationProfile:profile.region?{region:profile.region,theme:profile.theme}:null,
-createdAt:new Date().toISOString()
-};
-localStorage.setItem("yatraJourney",JSON.stringify(journey));
+plan,source,createdAt:new Date().toISOString()
+}));
+}catch{}
 
 document.getElementById("resultSection").classList.add("show");
-document.getElementById("statusText").textContent="Journey created successfully.";
+document.getElementById("statusText").textContent=source==="ai"?"Journey created with Yatra AI.":"Journey created (offline planner).";
 document.getElementById("resultSection").scrollIntoView({behavior:"smooth",block:"start"});
 }
 
-form.addEventListener("submit",e=>{
+form.addEventListener("submit",async e=>{
 e.preventDefault();
 const d=destination.value.trim();
 if(!d){destination.focus();return}
@@ -413,13 +493,21 @@ destination:d,interests:getInterests(),budget:getBudget(),style:travelType.value
 duration:Number(duration.value)||3,notes:notes.value.trim(),startDate:startDate.value
 };
 generateButton.classList.add("loading");
-generateButton.querySelector("span").textContent="Creating your journey...";
-document.getElementById("statusText").textContent="Matching your preferences with the destination...";
-setTimeout(()=>{
-generateJourney(data);
+generateButton.querySelector("span").textContent="Yatra AI is planning...";
+document.getElementById("statusText").textContent="Yatra AI is designing your journey...";
+
+let plan,source;
+try{
+plan=await fetchAIPlan(data);
+source="ai";
+}catch(err){
+console.warn("AI unavailable, using local planner:",err);
+plan=buildLocalPlan(data);
+source="local";
+}
+renderJourney(data,plan,source);
 generateButton.classList.remove("loading");
 generateButton.querySelector("span").textContent="Create my journey";
-},700);
 });
 
 [destination,travelType,startDate,duration,notes].forEach(el=>{
